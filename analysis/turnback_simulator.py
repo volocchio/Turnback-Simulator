@@ -32,6 +32,14 @@ G_FPS2 = 32.174  # ft/s²
 DT = 0.10
 _KT_TO_FPS = 6076.12 / 3600.0  # 1 knot in ft/s
 
+# Built-in aim allowance (ft) added to the computed braking rollout when the
+# runway model picks a touchdown aim point. A landing that cannot stop on the
+# runway is scored as a failed turnback, and the glide to the aim point is
+# only good to a few tens of feet, so aiming for exactly the rollout distance
+# would reject a return for a miss of a few feet. The user's "Touchdown safety
+# margin" input is added on top of this.
+TOUCHDOWN_AIM_ALLOWANCE_FT = 100.0
+
 # Prop drag increments (ΔCDo) after engine failure.
 #
 # Two prop types × distinct rotational states:
@@ -379,6 +387,8 @@ def _aborted_result(reason):
         "dist_from_threshold": 0.0,
         "landing_rollout": 0.0,
         "runway_overrun": False,
+        "overrun_failure": False,
+        "overrun_ft": 0.0,
         "remaining_runway": None,
         "computed_aim_y": 0.0,
         "speed_info": {"mode": "aborted", "reason": reason},
@@ -621,7 +631,7 @@ def _compute_phase_summary(trajectory, failure_alt_agl):
         'reaction': "Engine quits — wings level, pitch for glide, identify the failure. "
                     "No turn yet; altitude is bleeding off in straight flight.",
         'turn': "Coordinated bank toward the runway.  This is where most altitude "
-                "is lost — sink rate scales with 1/cos(bank).",
+                "is lost — induced drag grows with the square of the load factor (1/cos²(bank)).",
         'return': "Wings rolled out on a track back to the runway.  Flaps may "
                   "deploy here to bleed energy and slow the approach.",
         'orbit': "Aircraft arrived high or off-line — extra ~360° to bleed "
@@ -952,7 +962,7 @@ def simulate_turnback(
         # runway_friction = 0.7 for wet asphalt (mu ≈ 0.21)
         mu_brake = 0.3 * runway_friction  # scale baseline mu by runway condition
         rollout_est = v_td_est ** 2 / (2.0 * G_FPS2 * mu_brake)
-        target_y = rollout_est + touchdown_margin_ft
+        target_y = rollout_est + touchdown_margin_ft + TOUCHDOWN_AIM_ALLOWANCE_FT
     else:
         target_y = 0.0
 
@@ -1131,8 +1141,8 @@ def simulate_turnback(
                             # a reverse landing the airplane crosses the far
                             # end heading -y and must touch down with at
                             # least rollout_est + margin of runway ahead.
-                            aim_y_min = rollout_est + touchdown_margin_ft
-                            aim_y_max = runway_length - touchdown_margin_ft
+                            aim_y_min = rollout_est + touchdown_margin_ft + TOUCHDOWN_AIM_ALLOWANCE_FT
+                            aim_y_max = runway_length - touchdown_margin_ft - TOUCHDOWN_AIM_ALLOWANCE_FT
                             if aim_y_min <= aim_y_candidate <= aim_y_max:
                                 smart_exit = True
                                 target_y = aim_y_candidate
@@ -1203,7 +1213,7 @@ def simulate_turnback(
                         # Already orbited reverse, still too high —
                         # switch to same-direction landing (continue ~180° more)
                         landing_direction = 'original'
-                        target_y = runway_length - rollout_est - touchdown_margin_ft
+                        target_y = runway_length - rollout_est - touchdown_margin_ft - TOUCHDOWN_AIM_ALLOWANCE_FT
                         phase = 'circuit'
                         orbit_heading_change = 0.0
                         max_orbits -= 1
@@ -1547,6 +1557,20 @@ def simulate_turnback(
         if landing_rollout > remaining_runway:
             runway_overrun = True
 
+    # An overrun is not a successful return. The airplane touched down on
+    # the pavement but cannot stop on it, so it leaves the runway end at
+    # speed. Score it as a failed turnback so the critical altitude is the
+    # lowest altitude from which the airplane actually stops on the runway.
+    # 'runway_overrun' stays True and 'overrun_ft' reports by how much, so
+    # the UI can say why the altitude was rejected.
+    overrun_failure = False
+    overrun_ft = 0.0
+    if success and use_runway and runway_overrun:
+        overrun_failure = True
+        overrun_ft = max(landing_rollout - (remaining_runway or 0.0), 0.0)
+        success = False
+        ground_impact = {'x': x, 'y': y}
+
     # Speed info for output
     speed_info = {'mode': speed_mode}
     _vbg_ov_clean = _select_vbg_override(gear_down, False, vbg_clean_kias, vbg_geardown_kias, vbg_landing_kias)
@@ -1620,6 +1644,8 @@ def simulate_turnback(
         'dist_from_threshold': dist_from_threshold,
         'landing_rollout': landing_rollout,
         'runway_overrun': runway_overrun,
+        'overrun_failure': overrun_failure,
+        'overrun_ft': overrun_ft,
         'remaining_runway': remaining_runway,
         'computed_aim_y': target_y,
         'speed_info': speed_info,
@@ -2240,6 +2266,52 @@ def build_turnback_envelope(
         len(envelope), straight_ahead_max_alt,
     )
     return critical_alt, envelope, critical_alt_left, critical_alt_right, straight_ahead_max_alt
+
+
+def summarize_overruns(envelope, critical_alt_left, critical_alt_right):
+    """Summarize runway overruns and stopping margin from an envelope.
+
+    For each side returns a dict:
+      margin_at_critical_ft  runway left after the braking rollout at that
+                             side's critical altitude (None if unavailable)
+      bands                  [(low_alt, high_alt, worst_overrun_ft), ...] of
+                             contiguous altitude rows ABOVE the critical
+                             altitude that reach the runway but are scored as
+                             failures because the airplane cannot stop on it
+      max_overrun_ft         worst overrun across those bands (0 if none)
+    """
+    out = {}
+    for side, crit in (('left', critical_alt_left), ('right', critical_alt_right)):
+        margin = None
+        bands = []
+        cur = None
+        for item in envelope or []:
+            res = item.get(side) or {}
+            alt = item.get('alt_agl')
+            if alt is None:
+                continue
+            if item.get('is_critical_' + side) and res.get('success'):
+                rem, roll = res.get('remaining_runway'), res.get('landing_rollout')
+                if rem is not None and roll is not None:
+                    margin = rem - roll
+            if alt > (crit or 0) and res.get('overrun_failure'):
+                ft = float(res.get('overrun_ft') or 0.0)
+                if cur is None:
+                    cur = [alt, alt, ft]
+                else:
+                    cur[1] = alt
+                    cur[2] = max(cur[2], ft)
+            elif cur is not None:
+                bands.append(tuple(cur))
+                cur = None
+        if cur is not None:
+            bands.append(tuple(cur))
+        out[side] = {
+            'margin_at_critical_ft': margin,
+            'bands': bands,
+            'max_overrun_ft': max((b[2] for b in bands), default=0.0),
+        }
+    return out
 
 
 # ---------------------------------------------------------------------------

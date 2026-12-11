@@ -99,6 +99,16 @@ The deploy script handles:
 - Flap and gear drag increments (ΔCDo_flap, ΔCDo_gear)
 - Prop drag options (feathered, windmilling, stopped)
 
+## Scoring notes
+
+- **Overrun = failure.** A return that reaches the runway but touches down so far along it that the braking rollout (v^2 / 2 g mu, mu = 0.3 x friction) runs off the end is scored as a failed return, with the overrun distance reported. The smart aim point leaves `TOUCHDOWN_AIM_ALLOWANCE_FT` (100 ft) of slack beyond the computed rollout so a return that only just stops is not scored as a miss. The UI shows the stopping margin at the critical altitude and lists "too high to stop" bands (the model does not slip or orbit to dump energy when high, so these are conservative).
+- **Winds-aloft direction.** Blank or 0 = speed only (as before); 1-359 = bearing the wind blows from; 360 = due north. See `engine/wind_input.py`.
+- **Takeoff flap** is not an input (it never changed the simulation); the data card only shows takeoff-flap rows for a result that carries one.
+
+## Security headers
+
+Streamlit cannot set response headers. The proposed Caddy block (HSTS, X-Frame-Options, nosniff, Referrer-Policy, Permissions-Policy and a Report-Only CSP) is in `deploy/caddy-turnback-headers.snippet`. It is not applied by deploying the app; add it to the Caddy site block by hand.
+
 ## References
 
 - **POH Data**: aircraft-specific stall speeds, L/D envelope

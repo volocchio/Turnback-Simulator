@@ -1,0 +1,26 @@
+# Security headers for turnback.voloaltro.tech
+#
+# Streamlit cannot set response headers, so these belong in the reverse proxy
+# (Caddy on the VPS).  NOT applied by this repo - review, then paste into the
+# existing turnback.voloaltro.tech site block, next to the existing
+# "import cf_only" / "import sso_nick" lines, and `caddy validate` + `caddy reload`.
+#
+# Roll the CSP out as Report-Only first, open the app (Teaching + Advanced,
+# map, 3-D chart, data-card preview), check the browser console for violations,
+# then rename Content-Security-Policy-Report-Only -> Content-Security-Policy.
+#
+# Streamlit needs 'unsafe-inline' and 'unsafe-eval' (its frontend bundle and
+# Plotly/pydeck), websockets back to its own origin, data:/blob: images, and
+# the data-card preview is a same-origin srcdoc iframe.  Map tiles load from
+# third-party tile servers, hence the https: img-src.
+
+header {
+    # Only meaningful once the site is served over HTTPS end to end (it is, via Cloudflare + Caddy).
+    Strict-Transport-Security "max-age=31536000"
+    X-Content-Type-Options "nosniff"
+    X-Frame-Options "SAMEORIGIN"
+    Referrer-Policy "strict-origin-when-cross-origin"
+    Permissions-Policy "camera=(), microphone=(), geolocation=(), payment=()"
+    Content-Security-Policy-Report-Only "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline' https:; img-src 'self' data: blob: https:; font-src 'self' data: https:; connect-src 'self' wss://turnback.voloaltro.tech https:; frame-src 'self' about: blob: data:; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+    -Server
+}
