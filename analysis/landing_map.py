@@ -590,7 +590,7 @@ def build_satellite_map(
         folium.PolyLine(
             [(airport.lat, airport.lon), (wind_lat, wind_lon)],
             color='#60a5fa', weight=2, opacity=0.8, dash_array='6,6',
-            tooltip=f"Wind from {wind_from_deg:.0f}° @ {wind_speed_kt:.0f} kt",
+            tooltip=f"Wind from {wind_from_deg:03.0f}°T @ {wind_speed_kt:.0f} kt",
         ).add_to(fmap)
 
     # Heart-shape envelope tracks (Charlie #G4)
@@ -673,7 +673,7 @@ def build_satellite_map(
             "<div style='display:flex;align-items:center;margin:2px 0;'>"
             "<span style='display:inline-block;width:30px;height:0;"
             "border-top: 2px dashed #60a5fa;margin-right:8px;'></span>"
-            f"<span style='font-size:11px;'>Wind from {wind_from_deg:.0f}° "
+            f"<span style='font-size:11px;'>Wind from {wind_from_deg:03.0f}°T "
             f"@ {wind_speed_kt:.0f} kt</span></div>"
         )
     # OSM landing-area swatches (good / caution / avoid).
@@ -1023,7 +1023,7 @@ def render_landing_map_section(
         drift_low = wind_drift_m(dead_low, ld_ratio, best_glide_kias, wind_speed_kt)
         drift_high = wind_drift_m(dead_high, ld_ratio, best_glide_kias, wind_speed_kt)
         st.caption(
-            f"⚠️ Wind {wind_speed_kt:.0f} kt from {wind_from_deg:.0f}° "
+            f"⚠️ Wind {wind_speed_kt:.0f} kt from {wind_from_deg:03.0f}°T "
             f"will drift the footprint downwind by ~"
             f"{drift_low / _M_PER_NM:.2f} nm (low) / "
             f"{drift_high / _M_PER_NM:.2f} nm (high). "

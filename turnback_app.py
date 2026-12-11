@@ -36,10 +36,14 @@ from engine.poh_data import (
 from analysis.turnback_simulator import (
     build_turnback_envelope, simulate_turnback, optimize_turnback, best_glide_kias,
     simulate_straight_ahead, find_straight_ahead_max_altitude,
-    find_critical_altitude,
+    find_critical_altitude, summarize_overruns,
     _select_vbg_override,
 )
-from analysis.data_card import build_takeoff_data_card, build_takeoff_data_card_pdf, build_pre_brief
+from analysis.data_card import (
+    build_takeoff_data_card, build_takeoff_data_card_pdf, build_pre_brief,
+    select_recommended_result, into_wind_direction,
+)
+from engine.wind_input import parse_wind_rows, editor_direction_for_surface
 
 # ── Page config for standalone mode ──
 try:
@@ -68,7 +72,17 @@ st.markdown(
       [data-baseweb="tooltip"] {
           font-size: 14px !important;
           line-height: 1.45 !important;
-          max-width: 360px !important;
+          max-width: min(360px, 90vw) !important;
+      }
+      /* Phones: tighter page padding, charts never wider than the screen,
+         and the data-card preview fits the viewport instead of being a fixed
+         1,400 px tall box (it scrolls inside). */
+      @media (max-width: 640px) {
+          .block-container { padding-left: 0.75rem !important; padding-right: 0.75rem !important; }
+          [data-testid="stMetricValue"] { font-size: 1.5rem !important; }
+          [data-testid="stPlotlyChart"], [data-testid="stDeckGlJsonChart"] { max-width: 100%; overflow-x: auto; }
+          iframe[height="1400"] { height: 82vh !important; }
+          iframe { max-width: 100%; }
       }
     </style>
     """,
@@ -127,6 +141,12 @@ def run_turnback_page():
           @media (max-width: 900px) {
               .tb-hero-grid { grid-template-columns: 1fr; }
               .tb-hero h1 { font-size: 2.0rem; }
+          }
+          @media (max-width: 640px) {
+              .tb-hero { padding: 22px 18px 18px 18px; border-radius: 12px; }
+              .tb-hero h1 { font-size: 1.6rem; }
+              .tb-hero .tb-sub { font-size: 1.02rem; }
+              .tb-art { max-width: 280px; margin: 0 auto; display: block; }
           }
           .tb-art { width: 100%; height: auto; }
           /* Climb-out path draw-on animation */
@@ -424,36 +444,16 @@ def run_turnback_page():
         max_value=int(mtow), value=int(mtow), step=50,
     )
 
-    # Flap setting — split into takeoff vs turn (Charlie #2 / moved up #C1).
-    # Takeoff flap drives the climb-out / liftoff-distance regime.
-    # Turn flap drives the post-failure aerodynamics.  These are usually
-    # different in real life: a pilot may depart with takeoff flaps deployed
-    # but retract them before initiating any turnback.
+    # Flap setting.  Only the TURN flap setting changes the physics.
+    # A separate "takeoff flap" input and a flap-retract altitude used to be
+    # offered here, but neither one is wired into the simulation yet (the
+    # takeoff flap was "recorded for reference"), so they are hidden until
+    # they drive the climb-out and liftoff model.  The values stay defined
+    # (clean takeoff, no retract altitude) because the result record and the
+    # data card read them.
     flap_options = {0: "Clean", 1: "Takeoff / 15°", 2: "Landing / Full"}
-    takeoff_flap_setting = st.sidebar.radio(
-        "Takeoff flap setting", list(flap_options.keys()),
-        format_func=lambda x: flap_options[x], index=0,
-        help="Flap position used during the takeoff ground-roll and initial climb. "
-             "Recorded for reference today; will drive computed liftoff distance "
-             "in a future update.  Real aircraft typically take off with a small "
-             "flap deflection (e.g. flaps 10) and retract before any turnback.",
-    )
-    # Charlie #C8 — interactive flap-retract logic on climb-out.
-    # If the pilot departed with takeoff flaps, ask at what AGL they retract.
-    # Below that altitude the failure happens with takeoff flaps still deployed
-    # (more drag, lower glide).  Above it, climb is clean.
-    if takeoff_flap_setting > 0:
-        flap_retract_alt_ft = st.sidebar.number_input(
-            "Retract takeoff flaps at (ft AGL)",
-            min_value=0, max_value=2000, value=400, step=50,
-            help="Altitude AGL at which takeoff flaps are retracted during a "
-                 "normal climb-out.  Typical: 200–500 ft AGL.  If engine failure "
-                 "occurs **below** this altitude, the turn flap setting below is "
-                 "ignored and takeoff flaps are still deployed when the turn "
-                 "begins.  Above it, you're already clean.",
-        )
-    else:
-        flap_retract_alt_ft = 0
+    takeoff_flap_setting = 0
+    flap_retract_alt_ft = 0
     flap_setting = st.sidebar.radio(
         "Turn flap setting", list(flap_options.keys()),
         format_func=lambda x: flap_options[x], index=0,
@@ -900,12 +900,12 @@ def run_turnback_page():
             # Default = 45° right of runway heading (right-quartering headwind)
             _default_wind_from = int(round((runway_heading_true + 45.0) % 360.0)) if runway_heading_true else 45
             wind_from_true = wind_from_container.number_input(
-                "Surface wind FROM (°true)", min_value=0, max_value=359,
+                "Surface wind FROM (°true)", min_value=0, max_value=360,
                 value=_default_wind_from, step=1,
                 help="Wind direction in true degrees (matches METAR).  "
                      "Headwind/crosswind components are computed from runway heading.  "
                      "Default = runway heading + 45° (right-quartering headwind).  "
-                     "Type any value 0–359°.",
+                     "Type any value 0–360° (0 and 360 are both due north).",
                 key='tb_wind_from_true',
             )
         else:
@@ -966,14 +966,15 @@ def run_turnback_page():
     st.sidebar.caption(
         "*Wind at altitude: get from ForeFlight winds-aloft tab.  "
         "Add or remove rows as needed; surface (0 ft) is the wind above.*  \n"
-        "*Direction column is now wired through the engine (E3): wind direction "
+        "*Direction column is wired through the engine (E3): wind direction "
         "is interpolated per-altitude using sin/cos to handle the 0/360° wrap.  "
-        "Leave Direction = 0 to keep a row speed-only.*"
+        "Enter **360** for a wind from due north.  Leave Direction blank or 0 "
+        "to keep a row speed-only (it then uses the surface wind direction).*"
     )
     default_wind_rows = pd.DataFrame([
-        {"Alt (ft)": 1000, "Dir (°)": int(round(wind_from_true)) if wind_speed > 0 else 0, "Kt": float(wind_speed)},
-        {"Alt (ft)": 2000, "Dir (°)": int(round(wind_from_true)) if wind_speed > 0 else 0, "Kt": float(wind_speed)},
-        {"Alt (ft)": 3000, "Dir (°)": int(round(wind_from_true)) if wind_speed > 0 else 0, "Kt": float(wind_speed)},
+        {"Alt (ft)": 1000, "Dir (°)": editor_direction_for_surface(wind_from_true, wind_speed), "Kt": float(wind_speed)},
+        {"Alt (ft)": 2000, "Dir (°)": editor_direction_for_surface(wind_from_true, wind_speed), "Kt": float(wind_speed)},
+        {"Alt (ft)": 3000, "Dir (°)": editor_direction_for_surface(wind_from_true, wind_speed), "Kt": float(wind_speed)},
     ])
     wind_profile_df = st.sidebar.data_editor(
         default_wind_rows,
@@ -992,9 +993,10 @@ def run_turnback_page():
             ),
             "Dir (°)": st.column_config.NumberColumn(
                 min_value=0, max_value=360, step=10, format="%d",
-                help="Wind FROM direction in true degrees.  Interpolated "
-                     "per-altitude with sin/cos to handle 0/360° wrap.  "
-                     "Leave 0 to keep a row speed-only.",
+                help="Wind FROM direction in true degrees (1-359; 360 = due "
+                     "north).  Interpolated per-altitude with sin/cos to "
+                     "handle the 0/360° wrap.  Blank or 0 = speed only "
+                     "(surface wind direction is used).",
                 width="small",
             ),
             "Kt": st.column_config.NumberColumn(
@@ -1004,34 +1006,17 @@ def run_turnback_page():
             ),
         },
     )
-    # Build wind_profile list of (alt_ft, speed_kt) tuples for the engine,
-    # ignoring blank or zero-altitude rows.  Direction column (E3) is now
-    # also consumed: per-altitude wind direction is converted to runway-
-    # relative degrees and passed in as wind_dir_profile.
-    wind_profile = []
-    wind_dir_profile = []
+    # Build the engine's wind_profile / wind_dir_profile from the editor
+    # rows (see engine/wind_input.py for the direction conventions:
+    # blank or 0 = speed only, 1-359 = bearing, 360 = due north).
     try:
-        for _, row in wind_profile_df.iterrows():
-            a = row.get("Alt (ft)")
-            s = row.get("Kt")
-            d = row.get("Dir (°)")
-            if pd.notna(a) and pd.notna(s) and float(a) > 0:
-                wind_profile.append((float(a), float(s)))
-                if pd.notna(d) and float(d) > 0:
-                    # Convert true direction to runway-relative.  In airport-
-                    # DB mode runway_heading_true is the actual heading; in
-                    # legacy mode the user input is already runway-relative
-                    # (runway treated as heading 0).
-                    if use_airport_db:
-                        rel = (float(d) - runway_heading_true) % 360.0
-                    else:
-                        rel = float(d) % 360.0
-                    wind_dir_profile.append((float(a), rel))
+        wind_profile, wind_dir_profile = parse_wind_rows(
+            (row for _, row in wind_profile_df.iterrows()),
+            runway_heading_true=runway_heading_true,
+            use_airport_db=use_airport_db,
+        )
     except Exception:
-        wind_profile = []
-        wind_dir_profile = []
-    if not wind_dir_profile:
-        wind_dir_profile = None  # engine treats None as "constant surface dir"
+        wind_profile, wind_dir_profile = [], None
 
     # Legacy wind_1000/2000/3000 kept zeroed — wind_profile takes precedence.
     wind_1000_kt = 0
@@ -1617,11 +1602,12 @@ def run_turnback_page():
     # ── Pre-brief banner (May 2026) ──
     # Same one-paragraph self-brief that gets embedded in the printed
     # Takeoff Data Card.  Read aloud at the hold-short line.
-    _crit_for_brief = None
-    for _item in envelope:
-        if _item.get('is_critical_left') or _item.get('is_critical_right'):
-            _crit_for_brief = _item.get('left') or _item.get('right')
-            break
+    # The brief and the data card describe the RECOMMENDED turn (the side with
+    # the lower critical altitude), not always the left turn.
+    _rec_side, _crit_for_brief = select_recommended_result(
+        envelope, critical_alt_left, critical_alt_right,
+        res.get('wind_from_deg', 0) or 0, res.get('wind_speed', 0) or 0,
+    )
     try:
         _brief_text = build_pre_brief(res, _crit_for_brief, safety_margin_factor)
         st.markdown(
@@ -1661,6 +1647,36 @@ def run_turnback_page():
     else:
         col5.metric("Turn Radius", "—")
 
+    # ── Stopping margin / overrun summary ──
+    # A return that touches down but cannot stop on the runway is scored as a
+    # failed turnback.  Show the stopping margin at each critical altitude
+    # and the altitude bands above it that are rejected for overrunning.
+    _ov = summarize_overruns(envelope, critical_alt_left, critical_alt_right)
+    _margin_bits = []
+    for _side in ('left', 'right'):
+        _m = _ov[_side]['margin_at_critical_ft']
+        if _m is not None:
+            _margin_bits.append(f"{_side.upper()} {_m:+,.0f} ft")
+    if _margin_bits:
+        st.caption(
+            "🛬 **Stopping margin at the critical altitude** (runway left after "
+            "braking rollout): " + " · ".join(_margin_bits)
+            + ".  Zero or negative would mean an overrun."
+        )
+    _ov_lines = []
+    for _side in ('left', 'right'):
+        for _lo, _hi, _mx in _ov[_side]['bands']:
+            _span = f"{_lo:,.0f} ft AGL" if _lo == _hi else f"{_lo:,.0f}–{_hi:,.0f} ft AGL"
+            _ov_lines.append(f"**{_side.upper()}** from {_span}: up to {_mx:,.0f} ft past the runway end")
+    if _ov_lines:
+        st.warning(
+            "🛑 **Too high to stop:** above the critical altitude, some failure "
+            "altitudes reach the runway but touch down too far along it to stop, "
+            "so they are scored as failed returns (not successes).  "
+            + "  ·  ".join(_ov_lines)
+            + ".  A real pilot would slip or orbit to lose the extra height first."
+        )
+
     _left_demonstrated = any(
         row.get("is_critical_left") and (row.get("left") or {}).get("success")
         for row in envelope
@@ -1689,9 +1705,9 @@ def run_turnback_page():
         _rwy_hdg = float(res.get('runway_heading_true', 0) or 0)
         _xw = float(res.get('crosswind_kt', 0) or 0)  # +right / –left
         # Determine which turn direction is "into the wind"
-        _into_wind = None
-        if abs(_xw) >= 1:
-            _into_wind = 'LEFT' if _xw > 0 else 'RIGHT'  # right xwind → turning LEFT goes into wind
+        # Wind from the RIGHT (+xw) → turning RIGHT swings the nose toward the
+        # wind (into it); wind from the LEFT → turning LEFT is into it.
+        _into_wind = into_wind_direction(_xw)
         if _delta_lr < 5:
             _msg = (f"⚖️ **LEFT vs RIGHT:** essentially tied "
                     f"({critical_alt_left:,.0f} ft vs {critical_alt_right:,.0f} ft "
@@ -2022,7 +2038,8 @@ def run_turnback_page():
                 "Same KIAS at altitude means **higher TAS** → wider turn radius "
                 "(R = V²/(g·tan φ)) and **longer climb time** to clear the critical "
                 "zone.  Engine power also drops with σ for normally-aspirated airframes, "
-                "which is reflected in the per-altitude thrust deck used by the climb model."
+                "so the climb uses the POH rate of climb scaled for weight and density "
+                "altitude (a thrust-deck model only for types without a POH row)."
             )
 
             # POH ROC scaled to weight + density (independent cross-check vs the sim)
@@ -2057,10 +2074,14 @@ def run_turnback_page():
                         help="POH ROC × (MTOW/W) × σ^n where n = 1.0 (NA) or 0.5 (turbo).",
                     )
                     st.caption(
-                        "POH cross-check is independent of the simulator's "
-                        "thrust-deck climb model.  Large disagreements between "
-                        "the two are a flag to verify the airframe drag polar "
-                        "or thrust-deck assumption."
+                        "The turnback simulation positions the failure point with "
+                        "this same POH rate of climb (scaled for weight and "
+                        "density altitude) whenever the type has a POH row; the "
+                        "thrust-deck estimate is only a fallback for types "
+                        "without one.  The \"Rate of climb\" metric above is a "
+                        "gradient-based estimate, so a large gap to the POH "
+                        "figures is a flag to check the drag polar or the "
+                        "climb-speed choice."
                     )
 
                     # P4 — Service-ceiling proximity warning
@@ -2290,20 +2311,23 @@ def run_turnback_page():
         st.info(
             "🛩️ **Landing strategy (runway model):** On final approach, the pilot deploys "
             "full landing flaps and decelerates to approach speed (1.3× Vs landing). "
-            "If still too high, the sim first tries to continue the turn and land "
-            "on the **original runway heading** (circuit phase). If altitude is still "
-            "excessive, a 360° orbit is used. A forward slip steepens descent "
-            "(up to 2× flapped drag). See the trajectory table for per-second "
-            "flap, slip, and phase state."
+            "If still too high, the sim first flies a 360° orbit; if it is still too "
+            "high it continues the turn to land on the **original runway heading** "
+            "(circuit phase). A forward slip steepens descent (parasite drag up to 3× "
+            "the flapped value, capped). A landing that touches down but cannot stop "
+            "on the remaining runway is scored as a failed return. See the trajectory "
+            "table for per-second flap, slip, and phase state."
         )
 
     # ── Speed info ──
     # Get speed_info from a critical altitude trajectory result
-    crit_result = None
-    for item in envelope:
-        if item.get('is_critical_left') or item.get('is_critical_right'):
-            crit_result = item['left']
-            break
+    # Use the recommended side's trajectory at its critical altitude.  (This
+    # used to take the first critical row's LEFT result, which is a failed
+    # left turn whenever the right side is the lower critical altitude.)
+    _rec_side, crit_result = select_recommended_result(
+        envelope, critical_alt_left, critical_alt_right,
+        res.get('wind_from_deg', 0) or 0, res.get('wind_speed', 0) or 0,
+    )
     if crit_result and 'speed_info' in crit_result:
         si = crit_result['speed_info']
         if si['mode'] in ('best_glide_1g', 'best_glide_nz'):
@@ -2415,6 +2439,8 @@ def run_turnback_page():
             )
         with dc_cols[2]:
             st.caption("Preview shown below ⬇")
+        # 1,400 px on desktop; the page CSS shrinks this frame to 82% of the
+        # viewport height on phones (it scrolls inside).
         st.components.v1.html(card_html, height=1400, scrolling=True)
     except Exception as e:
         st.error(f"Could not build data card: {e}")
@@ -2479,7 +2505,12 @@ def run_turnback_page():
         ld_ratio=float(_ld_ratio or 10.0),
         best_glide_kias=float(_vbg_kias_for_map or 70.0),
         wind_speed_kt=float(res.get('wind_speed', 0) or 0),
-        wind_from_deg=float(res.get('wind_from_deg', 0) or 0),
+        # TRUE bearing: the map draws a compass arrow and labels it, so the
+        # runway-relative angle used by the engine would point the wrong way.
+        wind_from_deg=float(
+            res.get('wind_from_true') if res.get('wind_from_true') is not None
+            else (res.get('wind_from_deg', 0) or 0)
+        ),
         liftoff_distance_ft=float(res.get('liftoff_distance', 0) or 0),
         default_airport_code=str(res.get('airport_ident') or ''),
         default_runway_heading=float(res.get('runway_heading_true') or 0),
@@ -2632,7 +2663,7 @@ def run_turnback_page():
             xaxis_title='Bank angle in turnback (deg)',
             yaxis=dict(title='Critical altitude (ft AGL)', side='left'),
             yaxis2=dict(title='Vs in turn (KIAS)', overlaying='y', side='right'),
-            height=420,
+            height=380,
             hovermode='x unified',
             legend=dict(orientation='h', yanchor='bottom', y=1.02, xanchor='right', x=1),
         )
@@ -2648,8 +2679,8 @@ def run_turnback_page():
             f"**This is why 'just bank harder' is wrong advice.**"
         )
         st.caption(
-            "Reference: [Rogers, *Looking Back at the Turn-Back Maneuver* (USNA)]"
-            "(https://www.usna.edu/AeroDept/_files/documents/Faculty/Rogers/RogersTurnBack.pdf) "
+            "Reference: [Rogers, *Estimating the Turnback Altitude* (NAR Associates / USNA)]"
+            "(https://www.nar-associates.com/technical-flying/impossible/EstimatingTurnbackAltitude.pdf) "
             "derives this trade analytically; [Jett, USAFA 1982 (DTIC ADA122862)]"
             "(https://apps.dtic.mil/sti/citations/ADA122862) confirmed it in simulator studies."
         )
@@ -2868,7 +2899,7 @@ def _show_optimizer_chart(results):
         title="Critical Altitude vs Bank Angle",
         xaxis_title="Bank Angle (°)",
         yaxis_title="Critical Altitude (ft AGL)",
-        height=450,
+        height=400,
         margin=dict(l=60, r=20, t=40, b=60),
         template='plotly_dark',
         legend=dict(font=dict(size=10)),
@@ -3032,7 +3063,7 @@ def _build_3d_plot(envelope, critical_alt, runway_length=0.0, aim_point=0.0, lif
                 center=dict(x=0, y=0.15, z=0),
             ),
         ),
-        height=700,
+        height=560,
         margin=dict(l=0, r=0, t=30, b=0),
         legend=dict(font=dict(size=10)),
         template='plotly_dark',
@@ -3231,7 +3262,7 @@ def _build_2d_plan(envelope, critical_alt, runway_length=0.0, aim_point=0.0,
         xaxis_title='Lateral Offset (ft)',
         yaxis_title='Distance Along Runway Heading (ft)',
         xaxis=dict(scaleanchor='y', scaleratio=1),
-        height=700,
+        height=560,
         margin=dict(l=60, r=20, t=30, b=60),
         legend=dict(font=dict(size=10)),
         template='plotly_dark',
@@ -3376,7 +3407,7 @@ def _show_curriculum_section():
     ## Turnback Simulator — Training Curriculum
 
     **For:** CFIs, Designated Pilot Examiners, and working single-engine pilots
-    **Reference:** [AC 61-83K](https://www.faa.gov/regulations_policies/advisory_circulars/index.cfm/go/document.information/documentID/1043603) · [AFH Ch 6](https://www.faa.gov/regulations_policies/handbooks_manuals/aviation/airplane_handbook) (proposed revisions) · [Rogers (USNA)](https://www.usna.edu/AeroDept/_files/documents/Faculty/Rogers/RogersTurnBack.pdf) · [Jett (USAFA, DTIC ADA122862)](https://apps.dtic.mil/sti/citations/ADA122862)
+    **Reference:** [AC 61-83K](https://www.faa.gov/regulations_policies/advisory_circulars/index.cfm/go/document.information/documentID/1043603) · [AFH Ch 6](https://www.faa.gov/regulations_policies/handbooks_manuals/aviation/airplane_handbook) (proposed revisions) · [Rogers (USNA)](https://www.nar-associates.com/technical-flying/impossible/EstimatingTurnbackAltitude.pdf) · [Jett (USAFA, DTIC ADA122862)](https://apps.dtic.mil/sti/citations/ADA122862)
     **Authors:** Nick Guida (Volo Altro / Tamarack) · Charlie Precourt (EAA McSpadden Project)
 
     ---
@@ -3621,8 +3652,8 @@ def _show_theory_section():
     
     This simulator is grounded in the **EAA McSpadden Project**, which includes:
     
-    1. **Prof. James F. Rogers** — *"Looking Back at the Turn-Back Maneuver"*
-       — [Naval Academy paper PDF](https://www.usna.edu/AeroDept/_files/documents/Faculty/Rogers/RogersTurnBack.pdf) ·
+    1. **Prof. David F. Rogers** (U.S. Naval Academy) — *"Estimating the Turnback Altitude"*
+       — [Paper PDF (nar-associates.com)](https://www.nar-associates.com/technical-flying/impossible/EstimatingTurnbackAltitude.pdf) ·
        [AOPA summary](https://www.aopa.org/news-and-media/all-news/2017/october/flight-training-magazine/the-impossible-turn)
        - Analytical method for calculating altitude loss in the turn
        - Accounts for lift/drag, load factor, turn geometry
@@ -3644,7 +3675,7 @@ def _show_theory_section():
        — Chapter 6 (takeoff/departure) and Chapter 18 (emergency procedures)
     
     5. **EAA Sport Aviation, May 2026** — *"Rethinking the Impossible Turn"* (McSpadden Project feature)
-       — [EAA Sport Aviation archive](https://www.eaa.org/eaa/news-and-publications/eaa-publications/sport-aviation)
+       *(print article; no stable online copy found)*
     
     6. **Standard Aerodynamic References**
        - Anderson, *Fundamentals of Aerodynamics* (McGraw-Hill, 6th ed.) — drag polar, load factor

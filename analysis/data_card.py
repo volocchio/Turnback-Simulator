@@ -40,6 +40,17 @@ def _fmt_dec(v, places=1, suffix=""):
         return "—"
 
 
+def _fmt_isa(isa_dev):
+    """'ISA 0 °C', 'ISA +10 °C', 'ISA −5 °C' (spaced, real minus sign)."""
+    try:
+        v = int(round(float(isa_dev)))
+    except (TypeError, ValueError):
+        return "ISA —"
+    if v == 0:
+        return "ISA 0 °C"
+    return f"ISA {'+' if v > 0 else '−'}{abs(v)} °C"
+
+
 # Charlie #F4 — per-phase explainer rendering for the data card.
 _PHASE_TITLES = {
     'reaction': "1. Reaction",
@@ -140,6 +151,53 @@ def _recommended_turn_direction(critical_alt_left: float,
                      f"{int(round(critical_alt_left))} ft AGL for LEFT.")
 
 
+def into_wind_direction(crosswind_kt, threshold_kt=1.0):
+    """Which turn direction is INTO the crosswind: 'RIGHT', 'LEFT' or None.
+
+    crosswind_kt follows engine.airport_db.wind_components: positive = wind
+    from the RIGHT of the runway heading, negative = from the LEFT.  Turning
+    toward the side the wind comes from is turning into it.
+    """
+    try:
+        xw = float(crosswind_kt)
+    except (TypeError, ValueError):
+        return None
+    if abs(xw) < threshold_kt:
+        return None
+    return 'RIGHT' if xw > 0 else 'LEFT'
+
+
+def select_recommended_result(envelope, critical_alt_left, critical_alt_right,
+                              wind_from_deg=0.0, wind_speed_kt=0.0):
+    """Pick the trajectory result for the RECOMMENDED turn direction.
+
+    Returns (side, result): side is 'left' or 'right' (the direction
+    _recommended_turn_direction picks, i.e. the lower critical altitude, with
+    the into-the-wind tiebreak when the two are within 5%), and result is that
+    side's simulate_turnback() output at its own critical altitude.
+    Returns (None, None) when no turnback solution exists or the envelope has
+    no matching row.
+    """
+    rec_dir, _ = _recommended_turn_direction(
+        critical_alt_left or 0, critical_alt_right or 0,
+        wind_from_deg or 0, wind_speed_kt or 0,
+    )
+    if rec_dir not in ("LEFT", "RIGHT"):
+        return None, None
+    side = rec_dir.lower()
+    crit = critical_alt_left if side == 'left' else critical_alt_right
+    flag = 'is_critical_' + side
+    for item in envelope or []:
+        if item.get(flag) and item.get(side) is not None:
+            return side, item[side]
+    # Fall back to the row nearest the critical altitude for that side.
+    rows = [i for i in (envelope or []) if i.get(side) is not None]
+    if rows and crit:
+        best = min(rows, key=lambda i: abs(i.get('alt_agl', 0) - crit))
+        return side, best[side]
+    return None, None
+
+
 def build_pre_brief(res: dict, crit_result: dict | None,
                     safety_margin_factor: float = 1.25) -> str:
     """One-paragraph plain-English pre-takeoff brief.
@@ -190,7 +248,15 @@ def build_pre_brief(res: dict, crit_result: dict | None,
           f"{wind_phrase}.")
 
     # ── Sentence 2: straight-ahead band ──
-    if sa_max > 0:
+    # One decision altitude: below the recommended turnback altitude, land
+    # straight ahead.  The straight-ahead reach is quoted as supporting
+    # information, so the two numbers never read as competing thresholds.
+    if crit_min > 0 and rec_dir in ("LEFT", "RIGHT"):
+        s2 = (f"On engine failure below {int(round(crit_recommend)):,} ft AGL, "
+              f"land straight ahead — there is not enough altitude to turn back"
+              + (f" (a straight-ahead landing is available up to "
+                 f"{int(round(sa_max)):,} ft AGL)." if sa_max > 0 else "."))
+    elif sa_max > 0:
         s2 = (f"On engine failure below {int(round(sa_max)):,} ft AGL, "
               f"land straight ahead — there is not enough altitude to turn back.")
     else:
@@ -198,10 +264,10 @@ def build_pre_brief(res: dict, crit_result: dict | None,
 
     # ── Sentence 3: turnback minimum ──
     if crit_min > 0 and rec_dir in ("LEFT", "RIGHT"):
-        s3 = (f"At or above {int(round(crit_recommend)):,} ft AGL "
+        s3 = (f"From {int(round(crit_recommend)):,} ft AGL up "
               f"({int(round(crit_recommend + field_elev)):,} ft MSL on the altimeter, "
               f"{safety_margin_factor:.2f}× safety factor), "
-              f"the turnback is feasible — favor a {rec_dir} turn "
+              f"a turnback is feasible — favor a {rec_dir} turn "
               f"(needs {int(round(crit_min)):,} ft AGL bare minimum).")
     else:
         s3 = "No turnback solution found at any altitude in the modeled envelope."
@@ -211,7 +277,7 @@ def build_pre_brief(res: dict, crit_result: dict | None,
         s4 = (f"Between {int(round(sa_max)):,} and {int(round(crit_min)):,} ft AGL "
               f"is the no-good-options band — climb through it as fast as possible.")
     elif sa_max > 0 and crit_min > 0:
-        s4 = "Straight-ahead and turnback coverage overlap — every altitude has an option."
+        s4 = "Every altitude has an option: straight ahead below, turnback above."
     else:
         s4 = ""
 
@@ -373,6 +439,17 @@ def build_takeoff_data_card(res: dict, crit_result: dict | None,
             f"than the table shows.</p>"
         )
 
+    # The takeoff-flap input is hidden in the app (it does not change the
+    # simulation), so these rows only appear for a result that carries one.
+    takeoff_flap_rows = ""
+    if flap_takeoff > 0:
+        takeoff_flap_rows = (
+            f"<tr><td class='label'>Takeoff flap</td><td class='value'>{_html.escape(_FLAP_LABELS.get(flap_takeoff, str(flap_takeoff)))}</td></tr>"
+            f"<tr><td class='label'>Flap-retract altitude</td><td class='value'>"
+            + ((_fmt_int(flap_retract_alt_ft, ' ft AGL') + " <span class='muted'>(climb-out: takeoff flaps until this altitude, then clean)</span>") if flap_retract_alt_ft > 0 else "<span class='muted'>not set</span>")
+            + "</td></tr>"
+        )
+
     css = """
     <style>
       @page { size: letter; margin: 0.5in; }
@@ -385,6 +462,12 @@ def build_takeoff_data_card(res: dict, crit_result: dict | None,
       td, th { padding: 3px 6px; text-align: left; vertical-align: top; }
       td.label { font-weight: bold; color: #444; width: 40%; }
       td.value { color: #000; }
+      /* Narrow screens (card preview in the phone browser): stack columns. */
+      @media screen and (max-width: 640px) {
+        table.cols2, table.cols2 > tbody, table.cols2 > tbody > tr, table.cols2 > tbody > tr > td { display: block; width: 100% !important; box-sizing: border-box; }
+        td.label { width: auto; }
+        body { margin: 6px; }
+      }
       /* xhtml2pdf doesn't support CSS grid — use a 2-column table wrapper */
       table.cols2 { width: 100%; border: none; }
       table.cols2 > tbody > tr > td { width: 50%; vertical-align: top; padding: 0 6px; border: none; }
@@ -439,7 +522,7 @@ def build_takeoff_data_card(res: dict, crit_result: dict | None,
 
     <div class='hero'>
       <div class='htitle'>{e(ac_label)} · {e(airport)} · RWY {e(runway)}</div>
-      <div class='hsub'>Weight {_fmt_int(weight, ' lb')} · Field {_fmt_int(field_elev, ' ft MSL')} · ISA{_fmt_dec(isa_dev, 0, '°C') if isa_dev >= 0 else _fmt_dec(isa_dev, 0, '°C')} · Wind {_fmt_int(wind_speed, ' kt')} from {_fmt_int(wind_from_true if wind_from_true is not None else wind_from_deg, '°')}</div>
+      <div class='hsub'>Weight {_fmt_int(weight, ' lb')} · Field {_fmt_int(field_elev, ' ft MSL')} · {_fmt_isa(isa_dev)} · Wind {_fmt_int(wind_speed, ' kt')} from {_fmt_int(wind_from_true if wind_from_true is not None else wind_from_deg, '°')}</div>
       <div class='hkey'>{_fmt_int(crit_recommend, ' ft AGL')}</div>
       <div class='hkeysub'>Recommended turnback minimum (× {safety_margin_factor:.2f} safety factor) · {e(rec_dir)} turn · {_fmt_int(crit_recommend_msl, ' ft MSL')} on the altimeter</div>
     </div>
@@ -464,8 +547,7 @@ def build_takeoff_data_card(res: dict, crit_result: dict | None,
         <tr><td class='label'>Surface wind</td><td class='value'>{wind_surface_html}</td></tr>
         <tr><td class='label'>Wind components</td><td class='value'><strong>{wind_components_html}</strong></td></tr>
         <tr><td class='label'>Climb-out KIAS</td><td class='value'>{_fmt_int(airspeed, ' KIAS')}</td></tr>
-        <tr><td class='label'>Takeoff flap</td><td class='value'>{e(_FLAP_LABELS.get(flap_takeoff, str(flap_takeoff)))}</td></tr>
-        <tr><td class='label'>Flap-retract altitude</td><td class='value'>{(_fmt_int(flap_retract_alt_ft, ' ft AGL') + " <span class='muted'>(climb-out: takeoff flaps until this altitude, then clean)</span>") if flap_takeoff > 0 and flap_retract_alt_ft > 0 else "<span class='muted'>n/a (clean takeoff)</span>"}</td></tr>
+        {takeoff_flap_rows}
         <tr><td class='label'>Turn flap</td><td class='value'>{e(_FLAP_LABELS.get(flap_turn, str(flap_turn)))}</td></tr>
         <tr><td class='label'>Bank angle (turnback)</td><td class='value'>{_fmt_int(bank, '°')}</td></tr>
         <tr><td class='label'>Turnback speed mode</td><td class='value'>{e(speed_mode_label)}</td></tr>
@@ -480,7 +562,6 @@ def build_takeoff_data_card(res: dict, crit_result: dict | None,
     <table>
       <tr><td class='label'>Available runway length</td><td class='value'>{_fmt_int(runway_length_published, ' ft')}</td></tr>
       <tr><td class='label'>Liftoff distance (POH-scaled)</td><td class='value'>{_fmt_int(liftoff_distance, ' ft')}</td></tr>
-      <tr><td class='label'>Last-abort point on runway</td><td class='value'>—  <span class='muted'>(future feature)</span></td></tr>
       <tr><td class='label'>Straight-ahead landing limit</td><td class='value'>0 – {_fmt_int(sa_max, ' ft AGL')} <span class='muted'>(failure below this altitude → land straight ahead, staying within the airport boundary — not just the runway asphalt)</span></td></tr>
     </table>
 
@@ -544,7 +625,7 @@ def build_takeoff_data_card(res: dict, crit_result: dict | None,
     </div>
     """
 
-    return f"<!doctype html><html><head><meta charset='utf-8'><title>Takeoff Data Card</title>{css}</head><body>{body}</body></html>"
+    return f"<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width, initial-scale=1'><title>Takeoff Data Card</title>{css}</head><body>{body}</body></html>"
 
 
 def build_takeoff_data_card_pdf(res: dict, crit_result: dict | None,
